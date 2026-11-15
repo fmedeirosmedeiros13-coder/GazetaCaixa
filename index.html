@@ -2605,9 +2605,45 @@ function DocThumb(props){
 }
 
 // ── Novo documento fiscal (Prestação de contas): escaneia, IA lê, usuário confere e salva ──
+// ── Regras de documento fiscal ──
+var TIPOS_DOC=['Cupom Fiscal','NF-e','NFS-e','Recibo (Aplicativos Transportes / Ifood)','Recibo Uber/99','DUA','DARF','Recibo'];
+function ehNotaFiscal(tipo){ return /^NF/i.test(String(tipo||'')); }
+// chave do documento: nº (sem zeros à esquerda) + CNPJ (ou fornecedor) — identifica o mesmo cupom/nota em rateios
+function chaveDoc(d){
+  var nf=String(d.num_nf||'').replace(/\D/g,'').replace(/^0+/,'');
+  if(!nf) return '';
+  var id=String(d.cnpj_fornec||'').replace(/\D/g,'');
+  if(!id) id=String(d.local||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().replace(/[^A-Z]/g,'').substring(0,8);
+  return nf+'|'+id;
+}
+// competência aberta = mês corrente (o caixa fecha até o dia 30/31; o dia 25 é só o parâmetro de aviso)
+function inicioCompetencia(hoje){
+  hoje=hoje||new Date();
+  return new Date(hoje.getFullYear(),hoje.getMonth(),1);
+}
+// data que conta para as saídas: NF pela data da nota; demais (cupom, recibo...) pela data em que foi prestado
+function dataSaidaDoc(l){
+  if(ehNotaFiscal(l.tipo_doc)) return l.data_nf||l.data;
+  if(l.data_prestacao) return l.data_prestacao;
+  var m=String(l.id||'').match(/-(\d{13})$/);
+  if(m){ var d=new Date(+m[1]); return ('0'+d.getDate()).slice(-2)+'/'+('0'+(d.getMonth()+1)).slice(-2)+'/'+d.getFullYear(); }
+  return l.data_nf||l.data;
+}
+function tipoPelaChave(chave){
+  var c=String(chave||'').replace(/\D/g,'');
+  if(c.length!==44) return '';
+  var mod=c.substring(20,22);
+  return mod==='65'?'Cupom Fiscal':mod==='55'?'NF-e':'';
+}
+
 function DocNovoModal(props){
   var setores=props.setores||[], user=props.user;
-  var st=useState({img:null,mime:'',lendo:false,valor:'',data:'',local:'',nf:'',cnpj:'',setor:props.setorPadrao||setores[0]||'',funcionario:user.name||'',conta_contabil:'',num_ordem:'',num_item:'',num_ems:'',num_sgp:''});
+  var ed=props.item||null; // edição de documento já prestado
+  var st=useState(ed?{img:ed.documento_fiscal_url||null,mime:'',lendo:false,valor:fmt(ed.valor),total:ed.valor_total_doc?fmt(ed.valor_total_doc):'',
+      data:ed.data_nf||ed.data||'',local:ed.local||'',nf:ed.num_nf||'',cnpj:ed.cnpj_fornec||'',setor:ed.setor||'',tipo_doc:ed.tipo_doc||'',
+      funcionario:ed.funcionario||user.name||'',conta_contabil:ed.conta_contabil||'',num_ordem:ed.num_ordem||'',num_item:ed.num_item||'',num_ems:ed.num_ems||'',num_sgp:ed.num_sgp||''}
+    : {img:null,mime:'',lendo:false,valor:'',total:'',data:'',local:'',nf:'',cnpj:'',setor:props.setorPadrao||setores[0]||'',tipo_doc:'',
+      funcionario:user.name||'',conta_contabil:'',num_ordem:'',num_item:'',num_ems:'',num_sgp:''});
   var f=st[0], setF=st[1];
   var fileRef=useRef();
   function upd(k,v){setF(function(p){var n=Object.assign({},p);n[k]=v;return n;});}
@@ -2630,6 +2666,8 @@ function DocNovoModal(props){
           if(err||!data){setF(function(p){return Object.assign({},p,{lendo:false});});return;}
           setF(function(p){return Object.assign({},p,{lendo:false,
             valor:data.valor?String(data.valor).replace('.',','):p.valor,
+            total:data.valor?String(data.valor).replace('.',','):p.total,
+            tipo_doc:p.tipo_doc||tipoPelaChave(data.chave_acesso),
             data:data.data||p.data, local:data.fornecedor?String(data.fornecedor).toUpperCase():p.local,
             nf:data.num_nf||p.nf, cnpj:data.cnpj||data.cnpj_fornec||p.cnpj});});
         });
@@ -2637,18 +2675,39 @@ function DocNovoModal(props){
     };
     r.readAsDataURL(file);
   }
+  function num(x){return parseFloat(String(x||'').replace(/\./g,'').replace(',','.'))||0;}
   function salvar(){
-    var v=parseFloat(String(f.valor).replace(/\./g,'').replace(',','.'))||0;
-    if(v<=0){props.toast.error('Informe o valor do documento.');return;}
+    var v=num(f.valor), tot=num(f.total);
+    if(!f.tipo_doc){props.toast.error('Selecione o tipo de documento.');return;}
+    if(v<=0){props.toast.error('Informe o valor deste lançamento.');return;}
     if(!f.setor){props.toast.error('Selecione o setor.');return;}
+    if(tot>0&&v>tot+0.005){props.toast.error('O valor do lançamento (R$ '+fmt(v)+') é maior que o total do documento (R$ '+fmt(tot)+').');return;}
     var dt=isoToBR(todayISO());
     var md=String(f.data||'').trim().match(/^(\d{1,2})[\/\.\-](\d{1,2})[\/\.\-](\d{2,4})/);
     if(md){ var yy=+md[3]; if(yy<100) yy+=2000; dt=('0'+md[1]).slice(-2)+'/'+('0'+md[2]).slice(-2)+'/'+yy; }
     else if(/^\d{4}-\d{2}-\d{2}/.test(String(f.data||''))) dt=isoToBR(String(f.data).substring(0,10));
-    props.onSave({id:uid(),origem:'doc',tipo:'SAÍDA',setor:f.setor,portador:user.name,operador_nome:user.name,
+    // Nota fiscal só vale dentro da competência aberta
+    if(ehNotaFiscal(f.tipo_doc)){
+      var pd=dt.split('/'), dNF=new Date(+pd[2],+pd[1]-1,+pd[0]), ini=inicioCompetencia();
+      if(dNF<ini){props.toast.error('Nota fiscal de '+dt+' está fora da competência (a partir de '+isoToBR(ini.toISOString().substring(0,10))+'). Notas fiscais não podem ser prestadas fora da competência.');return;}
+    }
+    // Rateio / reutilização: a soma dos lançamentos do mesmo documento não pode passar do total
+    var ch=chaveDoc({num_nf:f.nf,cnpj_fornec:f.cnpj,local:f.local});
+    if(ch){
+      var outros=(props.lanc||[]).filter(function(l){return isDocFiscal(l)&&(!ed||l.id!==ed.id)&&chaveDoc(l)===ch;});
+      if(outros.length){
+        var usado=outros.reduce(function(t,l){return t+(+l.valor||0);},0);
+        var totRef=tot||outros.reduce(function(m,l){return Math.max(m,+l.valor_total_doc||0);},0);
+        if(!totRef){props.toast.error('Este documento (nº '+f.nf+') já foi lançado. Para ratear, informe o "Valor total do documento".');return;}
+        if(usado+v>totRef+0.005){props.toast.error('Rateio excede o documento: já lançado R$ '+fmt(usado)+' + este R$ '+fmt(v)+' = R$ '+fmt(usado+v)+', maior que o total de R$ '+fmt(totRef)+'. Saldo disponível: R$ '+fmt(Math.max(0,totRef-usado))+'.');return;}
+        tot=totRef;
+      }
+    }
+    props.onSave({id:ed?ed.id:uid(),origem:'doc',tipo:'SAÍDA',setor:f.setor,portador:user.name,operador_nome:user.name,
       data:dt,data_nf:dt,valor:v,local:f.local||'DOCUMENTO FISCAL',num_nf:f.nf||'',cnpj_fornec:f.cnpj||'',
       empresa:'TV GAZETA',cod_fornec:'',centro_custo:'',id_datasul:'',funcionario:f.funcionario||'',conta_contabil:f.conta_contabil||'',num_ordem:f.num_ordem||'',num_item:f.num_item||'',num_ems:f.num_ems||'',num_sgp:f.num_sgp||'',
-      documento_fiscal_url:f.img||null,auditStatus:'aguardando',iaStatus:'AMARELO'});
+      documento_fiscal_url:f.img||null,auditStatus:'aguardando',iaStatus:'AMARELO',
+      tipo_doc:f.tipo_doc,valor_total_doc:tot||v,data_prestacao:ed&&ed.data_prestacao?ed.data_prestacao:isoToBR(todayISO())},!!ed);
     props.onClose();
   }
   var inp={width:'100%',background:C.bg2,border:'1px solid '+C.borderHi,borderRadius:6,padding:'8px 12px',fontSize:12,color:C.text0};
@@ -2668,9 +2727,16 @@ function DocNovoModal(props){
       e('p',{style:{fontSize:11,color:C.text2,marginBottom:10}},'A IA preenche os campos; confira e corrija antes de salvar.'),
       setores.length>1&&e(Fld,{label:'Setor *'},e('select',{value:f.setor,onChange:function(ev){upd('setor',ev.target.value);},style:inp},
         setores.map(function(x){return e('option',{key:x,value:x},x);}))),
+      e(Fld,{label:'Tipo de documento *'},e('select',{value:f.tipo_doc,onChange:function(ev){upd('tipo_doc',ev.target.value);},style:inp},
+        e('option',{value:''},'— selecione —'),
+        TIPOS_DOC.map(function(x){return e('option',{key:x,value:x},x);}))),
       e('div',{style:{display:'grid',gridTemplateColumns:'1fr 1fr',gap:10}},
-        e(Fld,{label:'Valor (R$) *'},e(TI,{value:f.valor,onChange:function(v){upd('valor',v);},placeholder:'0,00',mono:true})),
-        e(Fld,{label:'Data da NF'},e(TI,{value:f.data,onChange:function(v){upd('data',v);},placeholder:'dd/mm/aaaa',mono:true}))
+        e(Fld,{label:'Valor total do documento (R$)'},e(TI,{value:f.total,onChange:function(v){upd('total',v);},placeholder:'0,00',mono:true})),
+        e(Fld,{label:'Valor deste lançamento (R$) *'},e(TI,{value:f.valor,onChange:function(v){upd('valor',v);},placeholder:'0,00',mono:true}))
+      ),
+      e('div',{style:{fontSize:10,color:C.text2,marginTop:-4,marginBottom:8}},'Rateio: lance o mesmo documento várias vezes (uma por conta contábil); a soma não pode passar do total.'),
+      e('div',{style:{display:'grid',gridTemplateColumns:'1fr 1fr',gap:10}},
+        e(Fld,{label:'Data do documento'},e(TI,{value:f.data,onChange:function(v){upd('data',v);},placeholder:'dd/mm/aaaa',mono:true}))
       ),
       e(Fld,{label:'Fornecedor'},e(TI,{value:f.local,onChange:function(v){upd('local',v);}})),
       e('div',{style:{display:'grid',gridTemplateColumns:'1fr 1fr',gap:10}},
@@ -2725,7 +2791,13 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
     return m;
   },[lanc]);
   function pendExt(item){ return Math.max(0,(+item.valor||0)-(abat[item.id]||0)); }
-  function addDoc(item){
+  function addDoc(item, editando){
+    if(editando){
+      setLanc(function(p){return p.map(function(x){return x.id===item.id?Object.assign({},x,item):x;});});
+      try{ salvarLancamento(item); }catch(err){}
+      toast.success('✏️ Documento atualizado.');
+      return;
+    }
     setLanc(function(p){return [item].concat(p);});
     try{ salvarLancamento(item); }catch(err){}
     toast.success('📄 Documento de R$ '+fmt(item.valor)+' prestado — abatido do extrato.');
@@ -2811,18 +2883,23 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
       var pk=poolKeyOf(st);
       if(pk){
         var pool=SECTOR_POOLS[pk];
-        pool.setores.forEach(function(m){usados[m]=true;});
-        unidades.push({key:pk, nome:'CAIXA COMPARTILHADO', sub:pool.label, membros:pool.setores.slice(), limite:pool.limite});
+        pool.setores.forEach(function(m){
+          usados[m]=true;
+          if(setores.indexOf(m)>-1) unidades.push({key:m, nome:m, sub:'caixa compartilhado', membros:[m], limite:null, poolKey:pk, membroPool:true});
+        });
+        unidades.push({key:pk, nome:'TOTAL CAIXA COMPARTILHADO', sub:pool.label+' · saldo único', membros:pool.setores.slice(), limite:pool.limite, totalPool:true});
       } else { usados[st]=true; unidades.push({key:st, nome:st, sub:'', membros:[st], limite:null}); }
     });
     return unidades.map(function(u){
       var setor = u.key;
       var ab = (aberturas&&aberturas[setor])||{valor:0,dataRef:''};
+      // área do caixa compartilhado: usa a data do saldo único, mas o valor de abertura fica só na linha de total
+      if(u.membroPool){ var abP=(aberturas&&aberturas[u.poolKey])||{valor:0,dataRef:''}; ab={valor:0,dataRef:abP.dataRef,_pool:true}; }
       var dRef = ab.dataRef?new Date(ab.dataRef+'T00:00:00'):null;
       var ent = entradasAll.filter(function(l){return u.membros.indexOf(l.setor)>-1;});
       var sai = lanc.filter(function(l){return isDocFiscal(l)&&u.membros.indexOf(l.setor)>-1;});
-      var dSai = function(l){return parseAny(l.data_nf||l.data);}, vSai = function(l){return +l.valor||0;};
-      var dev = (devolucoes||[]).filter(function(d){return d.setor===setor||u.membros.indexOf(d.setor)>-1;});
+      var dSai = function(l){return parseAny(dataSaidaDoc(l));}, vSai = function(l){return +l.valor||0;};
+      var dev = (devolucoes||[]).filter(function(d){return d.setor===setor||(!u.membroPool&&u.membros.indexOf(d.setor)>-1);});
       function soma(list, getD, getV, de, ate){
         return list.reduce(function(s,x){
           var d=getD(x); if(!d) return s;
@@ -2849,17 +2926,20 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
       var sldFinal = sldInicial + entPer - saiPer;
       var semMov = entPer===0&&saiPer===0;
       var apInfo = aportes.find(function(a){return a.setor===setor;});
-      return {setor:setor, nome:u.nome, sub:u.sub, membros:u.membros, limite:u.limite!=null?u.limite:((apInfo&&apInfo.limite)||0), abertura:ab,
+      return {setor:setor, poolKey:u.poolKey, membroPool:!!u.membroPool, totalPool:!!u.totalPool, nome:u.nome, sub:u.sub, membros:u.membros, limite:u.limite!=null?u.limite:((apInfo&&apInfo.limite)||0), abertura:ab,
         sldInicial:sldInicial, entradas:entPer, saidas:saiPer, sldFinal:sldFinal,
         qtdRDs:qtdRDs, qtdDev:qtdDev, semMov:semMov};
     });
   },[allSec,fS,rds,lanc,aberturas,devolucoes,rangeAtual,aportes]);
-  const totCx = useMemo(()=>({
-    sldInicial:vCx.reduce(function(s,a){return s+a.sldInicial;},0),
-    entradas:vCx.reduce(function(s,a){return s+a.entradas;},0),
-    saidas:vCx.reduce(function(s,a){return s+a.saidas;},0),
-    sldFinal:vCx.reduce(function(s,a){return s+a.sldFinal;},0),
-  }),[vCx]);
+  const totCx = useMemo(()=>{
+    var base=vCx.filter(function(a){return !a.membroPool;});
+    return {
+      sldInicial:base.reduce(function(s,a){return s+a.sldInicial;},0),
+      entradas:base.reduce(function(s,a){return s+a.entradas;},0),
+      saidas:base.reduce(function(s,a){return s+a.saidas;},0),
+      sldFinal:base.reduce(function(s,a){return s+a.sldFinal;},0),
+    };
+  },[vCx]);
   const [abModal,setAbModal] = useState(null); // {setor, valor, dataRef}
   const [devModal,setDevModal] = useState(null); // {setor, data, valor, obs}
 
@@ -2910,14 +2990,14 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
     var vistosCC={}; rdsValidos = rdsValidos.filter(function(r){if(vistosCC[r.id])return false;vistosCC[r.id]=true;return true;});
     function dentro(d, dRef){ if(!d) return false; if(dRef&&d<dRef) return false; if(dIni&&d<dIni) return false; if(dFim&&d>dFim) return false; return true; }
 
-    var paginas = vCxFiltrado.map(function(cx){
+    var paginas = vCxFiltrado.filter(function(cx){return !cx.membroPool;}).map(function(cx){
       var setor = cx.setor;
       var dRef = cx.abertura&&cx.abertura.dataRef ? new Date(cx.abertura.dataRef+'T00:00:00') : null;
       var membros = cx.membros||[setor];
       var conta = (typeof SECTOR_CONTA!=='undefined'&&SECTOR_CONTA[membros[0]])||{};
       // linhas: cada lançamento dos RDs do setor no período
       var linhas=[];
-      lanc.filter(function(l){return isDocFiscal(l) && membros.indexOf(l.setor)>-1 && dentro(parseAny(l.data_nf||l.data), dRef);})
+      lanc.filter(function(l){return isDocFiscal(l) && membros.indexOf(l.setor)>-1 && dentro(parseAny(dataSaidaDoc(l)), dRef);})
         .forEach(function(l){
           linhas.push({forn:l.local||'', emp:l.empresa||'', saida:+l.valor||0, cf:l.cod_fornec||'', nf:l.num_nf||'', cc:l.centro_custo||'', ctb:l.conta_contabil||'', ord:l.num_ordem||'', req:l.id_datasul||''});
         });
@@ -3061,8 +3141,8 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
         )
       )
     ),
-    e(Modal,{open:docModal,onClose:function(){setDocModal(false);},title:'📷 Prestação de contas — novo documento fiscal',width:760},
-      docModal&&e(DocNovoModal,{user:user,toast:toast,onSave:addDoc,onClose:function(){setDocModal(false);},
+    e(Modal,{open:!!docModal,onClose:function(){setDocModal(false);},title:docModal&&docModal!==true?'✏️ Editar documento fiscal':'📷 Prestação de contas — novo documento fiscal',width:760},
+      docModal&&e(DocNovoModal,{user:user,toast:toast,onSave:addDoc,lanc:lanc,item:docModal===true?null:docModal,onClose:function(){setDocModal(false);},
         setores:allSec.filter(function(x){return x!=='TODOS'&&hasAcc(user,x);}),setorPadrao:fS||''})
     ),
     e(Modal,{open:!!scanItem,onClose:()=>setScanItem(null),
@@ -3218,10 +3298,8 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
     Object.keys(SECTOR_POOLS).map(function(poolKey){
       var pool = SECTOR_POOLS[poolKey];
       // Só mostra se o filtro atual inclui ao menos um setor do pool
-      var poolVisivel = fS===''
-        ? true  // "Todos os setores" — não mostra (muito genérico)
-        : pool.setores.indexOf(fS) > -1; // mostra só se filtrar por um dos 3
-      if(!poolVisivel) return null;
+      // Painel removido a pedido: a Visão de Caixa já mostra cada área e o total do caixa compartilhado
+      if(true) return null;
       // Soma TUDO que os setores do pool gastaram (saídas)
       var poolLanc = fL.filter(function(l){
         return pool.setores.indexOf(l.setor) > -1 && l.tipo==='SAÍDA';
@@ -3341,14 +3419,14 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
           e('tbody',null,
             vCxFiltrado.map(function(a){
               var isNeg   = a.sldFinal<0;
-              var semAb   = !a.abertura||!a.abertura.dataRef;
+              var semAb   = !a.membroPool&&(!a.abertura||!a.abertura.dataRef);
               var corBadge= isNeg?'red': a.semMov?'gray':'green';
-              return e('tr',{key:a.setor,style:{borderBottom:'1px solid '+C.border+'22',
-                background:isNeg?C.red+'08':'transparent'}},
+              return e('tr',{key:a.setor,style:{borderBottom:'1px solid '+C.border+(a.totalPool?'':'22'),
+                background:a.totalPool?C.blue+'14':isNeg?C.red+'08':'transparent',fontStyle:a.totalPool?'normal':undefined}},
                 e('td',{style:{padding:'10px 12px',fontWeight:600,fontSize:12}},
                   a.nome||a.setor,
                   a.sub&&e('div',{style:{fontSize:9,color:C.text2,fontWeight:400,marginTop:2}},a.sub+' · saldo único'),
-                  user.hasGlobalAccess&&e('span',{title:'Definir saldo de abertura',onClick:function(){setAbModal({setor:a.setor,nome:a.nome,valor:String((a.abertura&&a.abertura.valor)||''),dataRef:(a.abertura&&a.abertura.dataRef)||''});},
+                  user.hasGlobalAccess&&!a.membroPool&&e('span',{title:'Definir saldo de abertura',onClick:function(){setAbModal({setor:a.setor,nome:a.nome,valor:String((a.abertura&&a.abertura.valor)||''),dataRef:(a.abertura&&a.abertura.dataRef)||''});},
                     style:{marginLeft:6,cursor:'pointer',fontSize:11,opacity:.7}},'✏️'),
                   user.hasGlobalAccess&&e('span',{title:'Devoluções / depósitos à conta',onClick:function(){setDevModal({setor:a.setor,nome:a.nome,data:'',valor:'',obs:''});},
                     style:{marginLeft:4,cursor:'pointer',fontSize:11,opacity:.7}},'↩'),
@@ -3456,7 +3534,7 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
           : e('div',{style:{overflowX:'auto'}},
               e('table',null,
                 e('thead',null,e('tr',null,
-                  e(TH,null,'Documento'),e(TH,null,'Data NF'),e(TH,null,'Fornecedor'),e(TH,null,'Nota fiscal'),e(TH,null,'Setor'),e(TH,{right:true},'Valor'),e(TH,null,'RD'),e(TH,null,'')
+                  e(TH,null,'Documento'),e(TH,null,'Data doc.'),e(TH,null,'Tipo'),e(TH,null,'Fornecedor'),e(TH,null,'Nº doc.'),e(TH,null,'Setor'),e(TH,{right:true},'Valor'),e(TH,null,'RD'),e(TH,null,'')
                 )),
                 e('tbody',null,
                   docs.map(function(d){
@@ -3464,6 +3542,7 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
                     return e('tr',{key:'doc_'+d.id,style:{borderBottom:'1px solid '+C.border+'22'}},
                       e('td',{style:{padding:'6px 14px'}},e(DocThumb,{url:d.documento_fiscal_url,size:46})),
                       e('td',{style:{padding:'9px 14px',fontFamily:C.mono,fontSize:12,color:C.text2,whiteSpace:'nowrap'}},d.data_nf||d.data||'—'),
+                      e(TD,null,e('span',{style:{background:C.bg3,color:d.tipo_doc?C.blueHi:C.amber,padding:'1px 6px',borderRadius:4,fontSize:10,whiteSpace:'nowrap'}},d.tipo_doc||'⚠ sem tipo')),
                       e(TD,{bold:true,style:{maxWidth:200,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},d.local||'—'),
                       e(TD,{mono:true},d.num_nf||'—'),
                       e(TD,null,e('span',{style:{background:C.bg3,padding:'2px 6px',borderRadius:4,fontSize:10}},String(d.setor||'').substring(0,14))),
@@ -3471,14 +3550,19 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
                         e('div',null,'R$ '+fmt(d.valor)),
                         (function(){
                           var kAb=(typeof poolKeyOf==='function'&&poolKeyOf(d.setor))||d.setor;
-                          var ab=aberturas&&aberturas[kAb]; var dd=parseAny(d.data_nf||d.data);
+                          var ab=aberturas&&aberturas[kAb]; var dd=parseAny(dataSaidaDoc(d));
+                          var exc=(function(){var ch=chaveDoc(d);if(!ch)return null;var g=lanc.filter(function(x){return isDocFiscal(x)&&chaveDoc(x)===ch;});var tot=g.reduce(function(m,x){return Math.max(m,+x.valor_total_doc||0);},0);var u=g.reduce(function(t,x){return t+(+x.valor||0);},0);return (tot&&u>tot+0.005)?'⚠ rateio excede o documento (R$ '+fmt(u)+' de R$ '+fmt(tot)+')':(g.length>1?'rateio '+g.length+'x · total R$ '+fmt(tot||u):null);})();
+                          if(exc&&exc.indexOf('⚠')===0) return e('div',{style:{fontSize:8,color:C.red,fontWeight:600}},exc);
                           if(!dd||isNaN(dd)) return e('div',{style:{fontSize:8,color:C.amber,fontWeight:400}},'⚠ data inválida — fora das saídas');
                           if(ab&&ab.dataRef&&dd<new Date(ab.dataRef+'T00:00:00')) return e('div',{style:{fontSize:8,color:C.amber,fontWeight:400}},'⚠ antes do saldo inicial ('+ab.dataRef.split('-').reverse().join('/')+') — fora das saídas');
+                          if(exc) return e('div',{style:{fontSize:8,color:C.text2,fontWeight:400}},exc);
                           return null;
                         })()
                       ),
                       e(TD,null,e('span',{style:{fontSize:10,color:noRD?C.green:C.text2}},noRD?('RD-'+(noRD.numero||'')):'—')),
-                      e('td',{style:{padding:'9px 14px'}},!noRD&&e('span',{title:'Excluir documento',onClick:function(){removerDoc(d);},style:{cursor:'pointer',color:C.red,fontSize:13}},'🗑'))
+                      e('td',{style:{padding:'9px 14px',whiteSpace:'nowrap'}},
+                        (!noRD||noRD.status===RD_STATUS.RASCUNHO||noRD.status===RD_STATUS.DEVOLVIDO)&&e('span',{title:'Editar documento',onClick:function(){setDocModal(d);},style:{cursor:'pointer',fontSize:13,marginRight:10}},'✏️'),
+                        !noRD&&e('span',{title:'Excluir documento',onClick:function(){removerDoc(d);},style:{cursor:'pointer',color:C.red,fontSize:13}},'🗑'))
                     );
                   })
                 )
@@ -5067,7 +5151,7 @@ function TabMeusRDs({user,rds,setRds,lanc,setLanc,sMap,toast,setTab}) {
                 e('td',{style:{padding:'7px 10px',fontFamily:C.mono,color:C.text2,whiteSpace:'nowrap'}},l.data),
                 e('td',{style:{padding:'7px 10px',maxWidth:150,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},natureza),
                 e('td',{style:{padding:'7px 10px',whiteSpace:'nowrap'}},
-                  e('span',{style:{background:outEmp?C.amberDim:C.bg3,color:outEmp?C.amber:C.blueHi,padding:'1px 6px',borderRadius:4,fontSize:10}},l.tipo_doc||(l.num_nf?'NF-e':'Comprovante'))
+                  e('span',{style:{background:outEmp?C.amberDim:C.bg3,color:outEmp?C.amber:C.blueHi,padding:'1px 6px',borderRadius:4,fontSize:10}},l.tipo_doc||'⚠ sem tipo')
                 ),
                 e('td',{style:{padding:'7px 10px',fontFamily:C.mono,color:C.text2}},l.num_nf||'—'),
                 e('td',{style:{padding:'7px 10px',textAlign:'right',fontFamily:C.mono,fontWeight:600,color:C.red,whiteSpace:'nowrap'}},'R$ '+fmt(l.valor)),
