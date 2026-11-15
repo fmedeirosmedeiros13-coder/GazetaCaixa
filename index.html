@@ -586,7 +586,8 @@ const isoToBR = iso => { if(!iso) return ''; const [y,m,d]=iso.split('-'); retur
 const brToISO = br => { if(!br) return ''; const [d,m,y]=br.split('/'); return y+'-'+(m||'01').padStart(2,'0')+'-'+(d||'01').padStart(2,'0'); };
 // Documento fiscal prestado = lançamento que NÃO veio do extrato importado
 function isExtrato(l){ return !!(l&&l.operador_nome&&String(l.operador_nome).indexOf('Importação')===0); }
-function isDocFiscal(l){ return !!l && !isExtrato(l) && l.tipo!=='ENTRADA' && (+l.valor||0)>0; }
+function isDocFiscal(l){ return !!l && !isExtrato(l) && l.tipo!=='ENTRADA' && (+l.valor||0)>0 && l.autorizacao!=='pendente' && l.autorizacao!=='negada'; }
+function isDocEmAutorizacao(l){ return !!l && !isExtrato(l) && (l.autorizacao==='pendente'||l.autorizacao==='negada'); }
 const hasAcc = (user,setor) => { if(!user) return false; if(user.hasGlobalAccess||user.allowedSectors.includes('TODOS')) return true; return user.allowedSectors.includes(setor); };
 
 // ── R13: Cálculo do 2º dia útil do mês ────────────────────────────────────
@@ -2687,9 +2688,21 @@ function DocNovoModal(props){
     if(md){ var yy=+md[3]; if(yy<100) yy+=2000; dt=('0'+md[1]).slice(-2)+'/'+('0'+md[2]).slice(-2)+'/'+yy; }
     else if(/^\d{4}-\d{2}-\d{2}/.test(String(f.data||''))) dt=isoToBR(String(f.data).substring(0,10));
     // Nota fiscal só vale dentro da competência aberta
+    var autz=(ed&&ed.autorizacao)?{autorizacao:ed.autorizacao,autorizado_por:ed.autorizado_por||'',autorizado_em:ed.autorizado_em||''}:{};
+    if(!ehNotaFiscal(f.tipo_doc)) autz={}; // cupom/recibo não exigem autorização
     if(ehNotaFiscal(f.tipo_doc)){
       var pd=dt.split('/'), dNF=new Date(+pd[2],+pd[1]-1,+pd[0]), ini=inicioCompetencia();
-      if(dNF<ini){props.toast.error('Nota fiscal de '+dt+' está fora da competência (a partir de '+isoToBR(ini.toISOString().substring(0,10))+'). Notas fiscais não podem ser prestadas fora da competência.');return;}
+      if(dNF>=ini) autz={}; // dentro da competência: não precisa de autorização
+      if(dNF<ini && autz.autorizacao!=='autorizada'){
+        var compTxt=('0'+(ini.getMonth()+1)).slice(-2)+'/'+ini.getFullYear();
+        if(user.hasGlobalAccess){
+          if(!window.confirm('Nota fiscal de '+dt+' está fora da competência ('+compTxt+').\n\nComo administrador, deseja AUTORIZAR o registro?'))return;
+          autz={autorizacao:'autorizada',autorizado_por:user.name,autorizado_em:isoToBR(todayISO())};
+        } else {
+          if(!window.confirm('Nota fiscal de '+dt+' está fora da competência ('+compTxt+') e só pode ser registrada com autorização do administrador.\n\nEnviar para autorização? Enquanto não for autorizada, ela não entra nas saídas nem pode ir para RD.'))return;
+          autz={autorizacao:'pendente',autorizado_por:'',autorizado_em:''};
+        }
+      }
     }
     // Rateio / reutilização: a soma dos lançamentos do mesmo documento não pode passar do total
     var ch=chaveDoc({num_nf:f.nf,cnpj_fornec:f.cnpj,local:f.local});
@@ -2707,7 +2720,8 @@ function DocNovoModal(props){
       data:dt,data_nf:dt,valor:v,local:f.local||'DOCUMENTO FISCAL',num_nf:f.nf||'',cnpj_fornec:f.cnpj||'',
       empresa:'TV GAZETA',cod_fornec:'',centro_custo:'',id_datasul:'',funcionario:f.funcionario||'',conta_contabil:f.conta_contabil||'',num_ordem:f.num_ordem||'',num_item:f.num_item||'',num_ems:f.num_ems||'',num_sgp:f.num_sgp||'',
       documento_fiscal_url:f.img||null,auditStatus:'aguardando',iaStatus:'AMARELO',
-      tipo_doc:f.tipo_doc,valor_total_doc:tot||v,data_prestacao:ed&&ed.data_prestacao?ed.data_prestacao:isoToBR(todayISO())},!!ed);
+      tipo_doc:f.tipo_doc,valor_total_doc:tot||v,data_prestacao:ed&&ed.data_prestacao?ed.data_prestacao:isoToBR(todayISO()),
+      autorizacao:autz.autorizacao||'',autorizado_por:autz.autorizado_por||'',autorizado_em:autz.autorizado_em||''},!!ed);
     props.onClose();
   }
   var inp={width:'100%',background:C.bg2,border:'1px solid '+C.borderHi,borderRadius:6,padding:'8px 12px',fontSize:12,color:C.text0};
@@ -3509,8 +3523,9 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
 
     // ── PRESTAÇÃO DE CONTAS: documentos fiscais prestados (abatem o extrato) ──
     (function(){
-      var docs=fL.filter(isDocFiscal);
-      var totDocs=docs.reduce(function(t,d){return t+(+d.valor||0);},0);
+      var docs=fL.filter(function(l){return isDocFiscal(l)||isDocEmAutorizacao(l);});
+      var pendAut=docs.filter(function(l){return l.autorizacao==='pendente';}).length;
+      var totDocs=docs.filter(isDocFiscal).reduce(function(t,d){return t+(+d.valor||0);},0);
       var totPend=fL.filter(isExtrato).reduce(function(t,l){return t+pendExt(l);},0);
       function thumb(d){
         var u=d.documento_fiscal_url;
@@ -3526,7 +3541,8 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
             e('span',{style:{fontSize:16}},'📷'),'Escanear')
         ),
         e(FBar,null,
-          e('span',{style:{fontSize:11,color:C.green}},docs.length+' documento'+(docs.length===1?'':'s')+' · R$ '+fmt(totDocs)),
+          e('span',{style:{fontSize:11,color:C.green}},docs.filter(isDocFiscal).length+' documento'+(docs.filter(isDocFiscal).length===1?'':'s')+' · R$ '+fmt(totDocs)),
+          pendAut>0&&e('span',{style:{fontSize:11,color:C.amber,fontWeight:600}},'⏳ '+pendAut+' aguardando autorização do administrador'),
           e('span',{style:{marginLeft:'auto',fontSize:11,color:totPend>0.005?C.amber:C.green}},totPend>0.005?'Extrato pendente de comprovação: R$ '+fmt(totPend):'✓ Extrato totalmente comprovado')
         ),
         docs.length===0
@@ -3552,6 +3568,9 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
                           var kAb=(typeof poolKeyOf==='function'&&poolKeyOf(d.setor))||d.setor;
                           var ab=aberturas&&aberturas[kAb]; var dd=parseAny(dataSaidaDoc(d));
                           var exc=(function(){var ch=chaveDoc(d);if(!ch)return null;var g=lanc.filter(function(x){return isDocFiscal(x)&&chaveDoc(x)===ch;});var tot=g.reduce(function(m,x){return Math.max(m,+x.valor_total_doc||0);},0);var u=g.reduce(function(t,x){return t+(+x.valor||0);},0);return (tot&&u>tot+0.005)?'⚠ rateio excede o documento (R$ '+fmt(u)+' de R$ '+fmt(tot)+')':(g.length>1?'rateio '+g.length+'x · total R$ '+fmt(tot||u):null);})();
+                          if(d.autorizacao==='pendente') return e('div',{style:{fontSize:8,color:C.amber,fontWeight:600}},'⏳ NF fora da competência — aguardando autorização');
+                          if(d.autorizacao==='negada') return e('div',{style:{fontSize:8,color:C.red,fontWeight:600}},'✖ autorização negada'+(d.autorizado_por?' por '+d.autorizado_por:''));
+                          if(d.autorizacao==='autorizada') return e('div',{style:{fontSize:8,color:C.green,fontWeight:400}},'✓ fora da competência, autorizada por '+d.autorizado_por+' em '+d.autorizado_em);
                           if(exc&&exc.indexOf('⚠')===0) return e('div',{style:{fontSize:8,color:C.red,fontWeight:600}},exc);
                           if(!dd||isNaN(dd)) return e('div',{style:{fontSize:8,color:C.amber,fontWeight:400}},'⚠ data inválida — fora das saídas');
                           if(ab&&ab.dataRef&&dd<new Date(ab.dataRef+'T00:00:00')) return e('div',{style:{fontSize:8,color:C.amber,fontWeight:400}},'⚠ antes do saldo inicial ('+ab.dataRef.split('-').reverse().join('/')+') — fora das saídas');
@@ -3561,6 +3580,14 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
                       ),
                       e(TD,null,e('span',{style:{fontSize:10,color:noRD?C.green:C.text2}},noRD?('RD-'+(noRD.numero||'')):'—')),
                       e('td',{style:{padding:'9px 14px',whiteSpace:'nowrap'}},
+                        user.hasGlobalAccess&&d.autorizacao==='pendente'&&e('span',{title:'Autorizar registro fora da competência',onClick:function(){
+                          if(!window.confirm('Autorizar a NF '+(d.num_nf||'')+' de '+(d.data_nf||'')+' (R$ '+fmt(d.valor)+') fora da competência?'))return;
+                          addDoc(Object.assign({},d,{autorizacao:'autorizada',autorizado_por:user.name,autorizado_em:isoToBR(todayISO())}),true);
+                        },style:{cursor:'pointer',fontSize:13,marginRight:10}},'✅'),
+                        user.hasGlobalAccess&&d.autorizacao==='pendente'&&e('span',{title:'Negar autorização',onClick:function(){
+                          if(!window.confirm('Negar a autorização desta NF? Ela continuará fora das saídas.'))return;
+                          addDoc(Object.assign({},d,{autorizacao:'negada',autorizado_por:user.name,autorizado_em:isoToBR(todayISO())}),true);
+                        },style:{cursor:'pointer',fontSize:13,marginRight:10}},'✖'),
                         (!noRD||noRD.status===RD_STATUS.RASCUNHO||noRD.status===RD_STATUS.DEVOLVIDO)&&e('span',{title:'Editar documento',onClick:function(){setDocModal(d);},style:{cursor:'pointer',fontSize:13,marginRight:10}},'✏️'),
                         !noRD&&e('span',{title:'Excluir documento',onClick:function(){removerDoc(d);},style:{cursor:'pointer',color:C.red,fontSize:13}},'🗑'))
                     );
