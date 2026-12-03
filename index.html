@@ -347,7 +347,9 @@ function sanitizeForFirebase(obj) {
 
 function salvarLancamento(item) {
   if(!_db) return;
-  _db.collection('lancamentos').doc(item.id).set(sanitizeForFirebase(item))
+  // _ts é obrigatório: o listener ordena por ele e documento sem _ts não aparece nos outros aparelhos
+  var it = item._ts ? item : Object.assign({}, item, {_ts: Date.now()});
+  _db.collection('lancamentos').doc(it.id).set(sanitizeForFirebase(it))
     .catch(function(e){ console.error('Erro ao salvar lançamento:', e); });
 }
 
@@ -2788,23 +2790,46 @@ function TabDashboard({lanc,setLanc,aportes,user,sMap,toast,rds,aberturas,setAbe
   const [scanItem,setScanItem] = useState(null);
   const [docModal,setDocModal] = useState(false);
   // Cada documento fiscal abate as linhas de extrato pendentes mais antigas do mesmo caixa
+  // Robustez: o abatimento é guardado por OBJETO (não só por id), então linha sem id, com id
+  // repetido ou com data em outro formato não "perde" o valor abatido.
   const abat = useMemo(function(){
-    function dt(l){var d=l.data_nf||l.data;if(!d)return 0;if(/^\d{4}-/.test(d))return new Date(d.substring(0,10)).getTime();var p=String(d).split('/');if(p.length!==3)return 0;var y=+p[2];if(y<100)y+=2000;return new Date(y,+p[1]-1,+p[0]).getTime();}
-    var grupos={}, m={};
+    function dt(l){
+      var d=String(l.data_nf||l.data||'').trim(), x=null;
+      var iso=d.match(/^(\d{4})-(\d{2})-(\d{2})/), br=d.match(/^(\d{1,2})[\/\.\-](\d{1,2})[\/\.\-](\d{2,4})/);
+      if(iso) x=new Date(+iso[1],+iso[2]-1,+iso[3]);
+      else if(br){ var y=+br[3]; if(y<100) y+=2000; x=new Date(y,+br[2]-1,+br[1]); }
+      var t=x?x.getTime():NaN;
+      return isNaN(t)?8640000000000000:t; // sem data válida: vai para o fim da fila
+    }
+    function chaveSetor(s){
+      var pk=(typeof poolKeyOf==='function')&&poolKeyOf(s);
+      if(pk) return pk;
+      return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().replace(/\s+/g,' ').trim();
+    }
+    var grupos={}, porObj=new Map(), porId={}, vistos={};
     lanc.forEach(function(l){
-      var k=(typeof poolKeyOf==='function'&&poolKeyOf(l.setor))||l.setor;
+      if(!l) return;
+      if(l.id!=null&&l.id!==''){ var kid=String(l.id); if(vistos[kid]) return; vistos[kid]=true; } // id repetido conta uma vez só
+      var k=chaveSetor(l.setor);
       var g=grupos[k]||(grupos[k]={ext:[],doc:0});
       if(isExtrato(l)) g.ext.push(l); else if(isDocFiscal(l)) g.doc+=(+l.valor||0);
     });
     Object.keys(grupos).forEach(function(k){
       var g=grupos[k], resto=g.doc;
       g.ext.sort(function(a,b){return dt(a)-dt(b);}).forEach(function(l){
-        var a=Math.min(resto, +l.valor||0); m[l.id]=a; resto-=a;
+        var a=Math.max(0,Math.min(resto, +l.valor||0)); resto-=a;
+        porObj.set(l,a);
+        if(l.id!=null&&l.id!=='') porId[String(l.id)]=a;
       });
     });
-    return m;
+    return {porObj:porObj, porId:porId};
   },[lanc]);
-  function pendExt(item){ return Math.max(0,(+item.valor||0)-(abat[item.id]||0)); }
+  function pendExt(item){
+    if(!item) return 0;
+    var a=abat.porObj.get(item);
+    if(a==null&&item.id!=null) a=abat.porId[String(item.id)];
+    return Math.max(0,(+item.valor||0)-(a||0));
+  }
   function addDoc(item, editando){
     if(editando){
       setLanc(function(p){return p.map(function(x){return x.id===item.id?Object.assign({},x,item):x;});});
@@ -8010,11 +8035,13 @@ function App() {
     function startListeners() {
 
     // Escutar lançamentos em tempo real
+    // Sem orderBy no servidor: registros antigos gravados sem _ts também precisam aparecer.
+    // O id do registro cai no id do documento do Firestore quando o campo 'id' não existe.
     var unsubLanc = _db.collection('lancamentos')
-      .orderBy('_ts', 'desc')
       .onSnapshot(function(snap){
         var items = [];
-        snap.forEach(function(doc){ items.push(doc.data()); });
+        snap.forEach(function(doc){ var d = doc.data(); if(d.id==null||d.id==='') d.id = doc.id; items.push(d); });
+        items.sort(function(a,b){ return (b._ts||0)-(a._ts||0); });
         if(items.length > 0) setLanc(items);
       }, function(e){ console.error('Lanc listener:', e); });
 
